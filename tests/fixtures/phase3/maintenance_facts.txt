@@ -1,0 +1,2 @@
+Rotor inspection interval is 45 days.
+Pump operating pressure must not exceed 18 bar.

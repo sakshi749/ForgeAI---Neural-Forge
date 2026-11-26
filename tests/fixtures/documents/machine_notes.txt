@@ -1,0 +1,2 @@
+The sample turbine operates at 1,200 RPM.
+Inspection interval: 30 days.

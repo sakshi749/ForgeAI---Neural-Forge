@@ -1,0 +1,20 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Local configuration and logs
+.env
+logs/
+
+# Generated artifacts stay local. The folder itself is kept with .gitkeep.
+artifacts/**
+!artifacts/.gitkeep
+
+# Editors
+.idea/
+.vscode/
