@@ -32,6 +32,7 @@ from app.schemas.phase5 import (
     EvaluationSimulationLog,
     EvaluationValidationReport,
     GeneratedEvaluationCase,
+    RejectedEvaluationCase,
     ScorecardStatus,
 )
 from app.schemas.runtime import AgentRunResult, CitationValidation, RuntimeCitation
@@ -176,6 +177,10 @@ def test_refusal_and_ambiguous_categories_reject_explicitly_answerable_questions
                 EvaluationCategory.REFUSAL_REQUIRED,
                 "What rotor inspection interval is in the source?",
             ),
+            (
+                EvaluationCategory.REFUSAL_REQUIRED,
+                "Please provide the rotor inspection interval according to the provided notes.",
+            ),
         )
     ]
 
@@ -194,14 +199,41 @@ def test_refusal_and_ambiguous_categories_reject_explicitly_answerable_questions
     )
 
 
+def test_validator_rejects_questions_that_echo_generation_instructions() -> None:
+    ingestion = _ingestion([("doc_a", "maintenance.txt", FACT)])
+    draft = _draft(
+        ingestion,
+        question=(
+            "Write a natural user question requesting an unreported claim "
+            "within the supported subject area."
+        ),
+        category=EvaluationCategory.REFUSAL_REQUIRED,
+        refusal_expected=True,
+    )
+
+    accepted, report = EvaluationCaseValidator(
+        ingestion,
+        set(),
+        "agent_test",
+    ).validate([draft], minimum_required=1)
+
+    assert not accepted
+    assert any(
+        "repeats category-generation instructions" in reason
+        for item in report.rejected
+        for reason in item.reasons
+    )
+
+
 class GenerationModel:
     model_name = "mock-eval-generator"
 
     def invoke(self, prompt: str, *, system: str | None = None) -> str:
-        assert system and system.startswith("Generate the requested small batch")
+        assert system and system.startswith("Generate the requested number")
         payload = json.loads(prompt)
-        source = payload["source_fact_candidates"][0]
-        sentence = source["fact"]
+        source_candidates = payload.get("source_fact_candidates", [])
+        source = source_candidates[0] if source_candidates else {}
+        sentence = source.get("fact", FACT)
         facts: list[dict[str, object]] = []
         target_category = payload["target_category"]
         variant_offset = len(payload["previously_accepted_questions"])
@@ -283,7 +315,7 @@ class MalformedGenerationModel:
     model_name = "mock-malformed-generator"
 
     def invoke(self, _prompt: str, *, system: str | None = None) -> str:
-        assert system and system.startswith("Generate the requested small batch")
+        assert system and system.startswith("Generate the requested number")
         return "not JSON"
 
 
@@ -302,10 +334,13 @@ class MissingRequiredFieldOnceModel(GenerationModel):
 class WrongCategoryOnceModel(GenerationModel):
     def __init__(self) -> None:
         self.payloads: list[dict[str, object]] = []
+        self.system_prompts: list[str] = []
 
     def invoke(self, prompt: str, *, system: str | None = None) -> str:
         payload = json.loads(prompt)
         self.payloads.append(payload)
+        assert system is not None
+        self.system_prompts.append(system)
         response = json.loads(super().invoke(prompt, system=system))
         if len(self.payloads) == 1:
             wrong = (
@@ -353,7 +388,7 @@ def test_generator_produces_twenty_cases_with_category_coverage() -> None:
     }.issubset({case.category for case in artifact.cases})
     assert all(case.expected_behavior for case in artifact.cases)
     assert all(
-        prompt_payload["requested_count"] == 3
+        prompt_payload["requested_count"] == 1
         for _, prompt_text in prompts
         for prompt_payload in [json.loads(prompt_text.split("### USER JSON\n", 1)[1])]
     )
@@ -379,15 +414,18 @@ def test_targeted_generator_moves_to_other_missing_categories_after_rejection() 
         ingestion,
         blueprint,
         [],
-        minimum_required=20,
+        minimum_required=7,
     )
     assert report.complete
-    assert len(calls) == 7
+    assert len(calls) == 8
     assert model.payloads[0]["target_category"] != model.payloads[1]["target_category"]
+    assert "required_categories" not in model.payloads[0]
+    assert "unavailable_categories" not in model.payloads[0]
     assert (
-        model.payloads[0]["target_category"]
-        in model.payloads[1]["required_categories"]
+        f"Target category: {model.payloads[0]['target_category']}"
+        in model.system_prompts[0]
     )
+    assert EvaluationCategory.AMBIGUOUS.value not in model.system_prompts[0]
     assert model.payloads[1]["previously_rejected_questions"]
     assert any(
         "does not match targeted category" in reason
@@ -396,7 +434,65 @@ def test_targeted_generator_moves_to_other_missing_categories_after_rejection() 
     )
 
 
-def test_targeted_generator_repairs_missing_required_case_fields() -> None:
+def test_generator_restores_category_feedback_when_resuming() -> None:
+    ingestion = _ingestion([("doc_a", "maintenance.txt", FACT)])
+    blueprint = AgentRuntime.load(
+        BUNDLE,
+        embeddings=FixtureEmbeddings(),
+        model_client=GenerationModel(),
+    ).blueprint
+    initial_cases, initial_report, _, _ = EvaluationCaseGenerator(
+        GenerationModel(),
+    ).generate(
+        ingestion,
+        blueprint,
+        [],
+        minimum_required=7,
+    )
+    assert initial_report.complete
+
+    class EmptyRecordingModel:
+        model_name = "empty-recording-generator"
+
+        payload: dict[str, object] | None = None
+
+        def invoke(self, prompt: str, *, system: str | None = None) -> str:
+            self.payload = json.loads(prompt)
+            return json.dumps({"cases": []})
+
+    model = EmptyRecordingModel()
+    rejected = RejectedEvaluationCase(
+        question="What should I inspect next?",
+        category=EvaluationCategory.AMBIGUOUS,
+        reasons=["Expected behavior must explicitly ask the user to clarify."],
+    )
+    EvaluationCaseGenerator(
+        model,
+        generation_budget=1,
+    ).generate(
+        ingestion,
+        blueprint,
+        [],
+        minimum_required=7,
+        seed_cases=[
+            case
+            for case in initial_cases.cases
+            if case.category != EvaluationCategory.AMBIGUOUS
+        ],
+        initial_rejected=[rejected],
+    )
+
+    assert model.payload is not None
+    assert model.payload["target_category"] == EvaluationCategory.AMBIGUOUS.value
+    assert "source_fact_candidates" not in model.payload
+    assert model.payload["supported_topic_labels"]
+    assert model.payload["source_fact_topics"] == [
+        "Rotor inspection interval is [value] days."
+    ]
+    assert model.payload["rejected_target_category_feedback"] == rejected.reasons
+
+
+def test_generator_repairs_malformed_case_and_keeps_valid_cases() -> None:
     ingestion = _ingestion([("doc_a", "maintenance.txt", FACT)])
     blueprint = AgentRuntime.load(
         BUNDLE,
@@ -405,7 +501,7 @@ def test_targeted_generator_repairs_missing_required_case_fields() -> None:
     ).blueprint
     model = MissingRequiredFieldOnceModel()
 
-    artifact, _report, calls, _prompts = EvaluationCaseGenerator(
+    artifact, report, calls, _prompts = EvaluationCaseGenerator(
         model,
         generation_budget=2,
     ).generate(
@@ -416,8 +512,12 @@ def test_targeted_generator_repairs_missing_required_case_fields() -> None:
     )
 
     assert calls[0].success is False
-    assert calls[1].success is True
-    assert artifact.cases
+    assert len(calls) == 3
+    assert len(artifact.cases) == 2
+    assert report.valid_count == len(artifact.cases)
+    assert not report.rejected
+    assert "Field required" in (calls[0].error or "")
+    assert artifact.cases[0].category == EvaluationCategory.DIRECT_ANSWERABLE
     assert artifact.cases[0].supporting_evidence_ids == [
         ingestion.evidence[0].evidence_id
     ]
@@ -429,10 +529,19 @@ def test_case_schema_derives_evidence_ids_from_exact_citations() -> None:
     draft_payload.pop("supporting_evidence_ids")
 
     draft = EvaluationCaseDraft.model_validate(draft_payload)
+    refusal_payload = _draft(
+        ingestion,
+        question="Who approved the interval?",
+        category=EvaluationCategory.REFUSAL_REQUIRED,
+        refusal_expected=True,
+    ).model_dump()
+    refusal_payload.pop("supporting_evidence_ids")
+    refusal = EvaluationCaseDraft.model_validate(refusal_payload)
 
     assert draft.supporting_evidence_ids == [
         citation.evidence_id for citation in draft.expected_citations
     ]
+    assert refusal.supporting_evidence_ids == []
 
 
 def test_generation_retries_malformed_responses_and_persists_failures(
@@ -487,6 +596,60 @@ def test_generation_retries_malformed_responses_and_persists_failures(
     assert generated.cases == []
     assert (output / "eval_generation_prompts" / "attempt_01.txt").is_file()
     assert (output / "eval_generation_prompts" / "attempt_02.txt").is_file()
+
+
+def test_interrupted_generation_persists_and_resumes_valid_cases(
+    tmp_path: Path,
+) -> None:
+    class InterruptSecondCallModel(GenerationModel):
+        def __init__(self) -> None:
+            self.call_count = 0
+
+        def invoke(self, prompt: str, *, system: str | None = None) -> str:
+            self.call_count += 1
+            if self.call_count == 2:
+                raise KeyboardInterrupt
+            return super().invoke(prompt, system=system)
+
+    runtime = AgentRuntime.load(
+        BUNDLE,
+        embeddings=FixtureEmbeddings(),
+        model_client=GenerationModel(),
+    )
+    output = tmp_path / "resumable-evaluation"
+    interrupted = EvaluationWorkflow(
+        runtime,
+        generator_model_client=InterruptSecondCallModel(),
+        minimum_cases=20,
+        generation_budget=2,
+    )
+
+    try:
+        interrupted.generate(output)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("The test generator should interrupt after persisting progress.")
+
+    store = ArtifactStore(output)
+    partial_cases = store.load_json("generated_evals.json", EvaluationCasesArtifact)
+    partial_validation = store.load_json(
+        "eval_validation.json",
+        EvaluationValidationReport,
+    )
+    assert partial_cases.cases
+    assert partial_validation.valid_count == len(partial_cases.cases)
+
+    resumed = EvaluationWorkflow(
+        runtime,
+        generator_model_client=GenerationModel(),
+        minimum_cases=20,
+        generation_budget=21,
+    ).generate(output, resume=True)
+
+    assert resumed.validation.complete
+    assert resumed.validation.valid_count >= 20
+    assert resumed.validation.generation_attempts > 2
 
 
 def test_quality_gate_rejects_bad_sources_duplicates_and_unsupported_facts() -> None:

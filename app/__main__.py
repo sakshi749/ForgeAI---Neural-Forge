@@ -1,7 +1,12 @@
-
+import sys
 from pathlib import Path
 import json
 import html
+
+if __name__ == "__main__" and len(sys.argv) > 1:
+    from app.cli import main
+
+    raise SystemExit(main())
 
 import streamlit as st
 import plotly.graph_objects as go

@@ -1,0 +1,7 @@
+sku,description,category,unit_price_inr,stock_units,preferred_supplier,lead_time_days
+MP-101,Rotor inspection kit,Maintenance,12500,8,BlueHarbor Marine,7
+MP-102,Sea-water pump seal set,Mechanical,4850,24,BlueHarbor Marine,5
+MP-103,Hydraulic filter cartridge,Hydraulics,3200,40,Portline Components,9
+MP-104,Engine temperature sensor,Electronics,8700,3,Portline Components,14
+MP-105,Deck crane bearing set,Mechanical,22400,0,BlueHarbor Marine,21
+MP-106,Corrosion-resistant gasket pack,Maintenance,1750,65,Portline Components,6

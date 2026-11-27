@@ -258,8 +258,8 @@ python -m app eval-run --agent-dir "artifacts\phase3-real-verified" --evaluation
 Generation uses the configured local model. Invalid evidence references,
 unsubstantiated expected facts, duplicate questions, unsupported tools, and
 inconsistent refusal expectations are rejected. The generator makes
-category-targeted requests in small batches of three cases, validates each
-batch immediately, retries rejected or missing categories within the
+category-targeted requests for one case at a time, validates each response
+immediately, retries rejected or missing categories within the
 generation-call budget, and records each prompt and rejection. It reports
 incomplete coverage rather than filling the suite with invented cases.
 Multi-document, conflicting-source, and tool-use categories are required only
@@ -270,6 +270,13 @@ Evaluation model calls cap output at 2,048 tokens; case generation uses a
 separate sampling temperature of 0.7 to improve diversity. Each generation
 prompt and the in-progress simulation log are saved before its request, so an
 interrupted local inference still leaves an auditable attempt record.
+Validated cases and their source checks are also saved after every batch.
+Continue an interrupted generation or evaluation in the same directory with
+`--resume`; previously completed executions and judgments are retained:
+
+```powershell
+python -m app eval-run --agent-dir "artifacts\phase3-real-verified" --evaluation-dir "artifacts\phase5-recovery" --min-cases 20 --generation-budget 40 --resume
+```
 
 Generate a suite without executing it, or revalidate a saved suite:
 

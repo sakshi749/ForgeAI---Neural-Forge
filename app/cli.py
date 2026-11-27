@@ -172,6 +172,11 @@ def build_parser() -> argparse.ArgumentParser:
     eval_generate.add_argument("--min-cases", type=_minimum_evaluation_cases, default=20)
     eval_generate.add_argument("--generation-budget", type=_bounded_generation_budget, default=40)
     eval_generate.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue generation from saved cases and prompt/model-call history.",
+    )
+    eval_generate.add_argument(
         "--generation-attempts",
         type=_bounded_generation_attempts,
         default=None,
@@ -196,6 +201,11 @@ def build_parser() -> argparse.ArgumentParser:
     eval_run.add_argument("--evaluation-dir", type=Path, required=True)
     eval_run.add_argument("--min-cases", type=_minimum_evaluation_cases, default=20)
     eval_run.add_argument("--generation-budget", type=_bounded_generation_budget, default=40)
+    eval_run.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue saved generation and execution state in the evaluation directory.",
+    )
     eval_run.add_argument(
         "--generation-attempts",
         type=_bounded_generation_attempts,
@@ -552,7 +562,7 @@ def command_eval_generate(args: argparse.Namespace) -> int:
         minimum_cases=args.min_cases,
         generation_budget=args.generation_attempts or args.generation_budget,
     )
-    result = workflow.generate(args.output_dir)
+    result = workflow.generate(args.output_dir, resume=args.resume)
     print(
         json.dumps(
             {
@@ -602,7 +612,7 @@ def command_eval_run(args: argparse.Namespace) -> int:
         minimum_cases=args.min_cases,
         generation_budget=args.generation_attempts or args.generation_budget,
     )
-    result = workflow.run_full(args.evaluation_dir)
+    result = workflow.run_full(args.evaluation_dir, resume=args.resume)
     summary = result.scorecard.summary
     print(
         json.dumps(

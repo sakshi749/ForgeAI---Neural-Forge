@@ -63,20 +63,62 @@ class EvaluationWorkflow:
         )
         self.judge = EvaluationJudge(judge_model_client or runtime.model_client)
 
-    def generate(self, output_directory: Path) -> EvaluationRunResult:
+    def generate(
+        self,
+        output_directory: Path,
+        *,
+        resume: bool = False,
+    ) -> EvaluationRunResult:
         store = ArtifactStore(output_directory)
-        log = EvaluationSimulationLog(
-            agent_id=self.runtime.blueprint.agent_id,
-            generation_budget=self.generation_budget,
-            events=[
+        generated_path = Path(output_directory) / "generated_evals.json"
+        validation_path = Path(output_directory) / "eval_validation.json"
+        log_path = Path(output_directory) / "simulation_log.json"
+        resume_existing = resume and all(
+            path.is_file() for path in (generated_path, validation_path, log_path)
+        )
+        if resume_existing:
+            log = store.load_json("simulation_log.json", EvaluationSimulationLog)
+            existing_cases = store.load_json(
+                "generated_evals.json",
+                EvaluationCasesArtifact,
+            )
+            previous_validation = store.load_json(
+                "eval_validation.json",
+                EvaluationValidationReport,
+            )
+            if log.agent_id != self.runtime.blueprint.agent_id:
+                raise ValueError("Cannot resume an evaluation for a different agent.")
+            if existing_cases.agent_id != self.runtime.blueprint.agent_id:
+                raise ValueError("Saved evaluation cases belong to a different agent.")
+            log.generation_budget = self.generation_budget
+            log.completed_at = None
+            log.events.append(
                 EvaluationSimulationEvent(
                     stage="generation",
-                    status="started",
-                    detail="Generating document-grounded evaluation cases.",
+                    status="resumed",
+                    detail=f"Resuming after {log.generation_attempts} generation attempts.",
                 )
-            ],
-        )
-        store.save_json("simulation_log.json", log)
+            )
+        else:
+            log = EvaluationSimulationLog(
+                agent_id=self.runtime.blueprint.agent_id,
+                generation_budget=self.generation_budget,
+                events=[
+                    EvaluationSimulationEvent(
+                        stage="generation",
+                        status="started",
+                        detail="Generating document-grounded evaluation cases.",
+                    )
+                ],
+            )
+            existing_cases = EvaluationCasesArtifact(
+                agent_id=self.runtime.blueprint.agent_id,
+                generator_model=str(
+                    getattr(self.generator.model_client, "model_name", "unknown")
+                ),
+            )
+            previous_validation = None
+            store.save_json("simulation_log.json", log)
         authorized_tools = self.runtime.authorized_tools()
         authorized_names = {
             item.tool_name for item in authorized_tools if item.allowed
@@ -91,23 +133,18 @@ class EvaluationWorkflow:
             minimum_required=self.minimum_cases,
         )
         initial_validation.generation_budget = self.generation_budget
-        empty_cases = EvaluationCasesArtifact(
-            agent_id=self.runtime.blueprint.agent_id,
-            generator_model=str(
-                getattr(self.generator.model_client, "model_name", "unknown")
-            ),
-        )
-        empty_scorecard = build_scorecard(
-            log.evaluation_run_id,
-            self.runtime.blueprint.agent_id,
-            [],
-        )
-        store.save_json("generated_evals.json", empty_cases)
-        store.save_json("eval_validation.json", initial_validation)
-        store.save_json("agent_responses.json", EvaluationExecutionsArtifact())
-        store.save_json("judge_results.json", EvaluationJudgmentsArtifact())
-        store.save_json("scorecard.json", empty_scorecard)
-        store.save_text("scorecard.md", scorecard_markdown(empty_scorecard))
+        if not resume_existing:
+            empty_scorecard = build_scorecard(
+                log.evaluation_run_id,
+                self.runtime.blueprint.agent_id,
+                [],
+            )
+            store.save_json("generated_evals.json", existing_cases)
+            store.save_json("eval_validation.json", initial_validation)
+            store.save_json("agent_responses.json", EvaluationExecutionsArtifact())
+            store.save_json("judge_results.json", EvaluationJudgmentsArtifact())
+            store.save_json("scorecard.json", empty_scorecard)
+            store.save_text("scorecard.md", scorecard_markdown(empty_scorecard))
 
         def persist_prompt(name: str, text: str) -> None:
             store.save_text(f"eval_generation_prompts/{name}.txt", text)
@@ -129,6 +166,28 @@ class EvaluationWorkflow:
             log.errors = list(errors)
             store.save_json("simulation_log.json", log)
 
+        def persist_progress(
+            cases: EvaluationCasesArtifact,
+            validation: EvaluationValidationReport,
+            calls: list[ModelCallRecord],
+            errors: list[str],
+        ) -> None:
+            log.generation_attempts = validation.generation_attempts
+            log.generation_budget = self.generation_budget
+            log.model_calls = list(calls)
+            log.errors = list(errors)
+            log.completed_at = None
+            store.save_json("generated_evals.json", cases)
+            store.save_json("eval_validation.json", validation)
+            pending = build_scorecard(
+                log.evaluation_run_id,
+                self.runtime.blueprint.agent_id,
+                [make_not_executed(case) for case in cases.cases],
+            )
+            store.save_json("scorecard.json", pending)
+            store.save_text("scorecard.md", scorecard_markdown(pending))
+            store.save_json("simulation_log.json", log)
+
         cases, validation, calls, prompts = self.generator.generate(
             self.runtime.ingestion,
             self.runtime.blueprint,
@@ -140,10 +199,29 @@ class EvaluationWorkflow:
                 for spec in self.runtime.registry.list_specs()
                 if spec.name in authorized_names
             ],
+            seed_cases=existing_cases.cases if resume_existing else None,
+            starting_attempt=log.generation_attempts if resume_existing else 0,
+            initial_candidate_count=(
+                previous_validation.candidate_count
+                if resume_existing and previous_validation is not None
+                else 0
+            ),
+            initial_rejected=(
+                previous_validation.rejected
+                if resume_existing and previous_validation is not None
+                else None
+            ),
+            initial_generation_errors=(
+                log.errors if resume_existing else None
+            ),
+            initial_model_calls=(
+                log.model_calls if resume_existing else None
+            ),
             on_prompt=persist_prompt,
             on_model_calls=persist_model_calls,
+            on_progress=persist_progress,
         )
-        log.generation_attempts = len(prompts)
+        log.generation_attempts = validation.generation_attempts
         log.generation_budget = self.generation_budget
         log.model_calls = list(calls)
         store.save_json("generated_evals.json", cases)
@@ -241,7 +319,12 @@ class EvaluationWorkflow:
         store.save_json("eval_validation.json", report)
         return refreshed, report
 
-    def run_generated(self, evaluation_directory: Path) -> EvaluationRunResult:
+    def run_generated(
+        self,
+        evaluation_directory: Path,
+        *,
+        resume: bool = False,
+    ) -> EvaluationRunResult:
         store = ArtifactStore(evaluation_directory)
         cases_artifact, validation = self.validate_existing(evaluation_directory)
         log_path = Path(evaluation_directory) / "simulation_log.json"
@@ -258,14 +341,33 @@ class EvaluationWorkflow:
             )
         )
         cases = cases_artifact.cases
+        execution_path = Path(evaluation_directory) / "agent_responses.json"
+        judgment_path = Path(evaluation_directory) / "judge_results.json"
+        saved_execution_by_id: dict[str, EvaluationCaseExecution] = {}
+        judgments: list[EvaluationJudgeResult] = []
+        if resume and execution_path.is_file() and judgment_path.is_file():
+            saved_executions = store.load_json(
+                "agent_responses.json",
+                EvaluationExecutionsArtifact,
+            )
+            saved_judgments = store.load_json(
+                "judge_results.json",
+                EvaluationJudgmentsArtifact,
+            )
+            saved_execution_by_id = {
+                item.case_id: item for item in saved_executions.executions
+            }
+            judgments = list(saved_judgments.judgments)
         executions = [
-            EvaluationCaseExecution(
-                case_id=case.case_id,
-                execution_status=EvaluationExecutionStatus.NOT_EXECUTED,
+            saved_execution_by_id.get(
+                case.case_id,
+                EvaluationCaseExecution(
+                    case_id=case.case_id,
+                    execution_status=EvaluationExecutionStatus.NOT_EXECUTED,
+                ),
             )
             for case in cases
         ]
-        judgments: list[EvaluationJudgeResult] = []
         score_items = [make_not_executed(case) for case in cases]
         scorecard = build_scorecard(
             log.evaluation_run_id,
@@ -273,7 +375,7 @@ class EvaluationWorkflow:
             score_items,
         )
         execution_artifact = EvaluationExecutionsArtifact(executions=executions)
-        judgment_artifact = EvaluationJudgmentsArtifact()
+        judgment_artifact = EvaluationJudgmentsArtifact(judgments=judgments)
         self._persist_running_state(
             store,
             execution_artifact,
@@ -281,11 +383,27 @@ class EvaluationWorkflow:
             scorecard,
             log,
         )
+        if saved_execution_by_id:
+            scorecard = self.rescore_persisted(evaluation_directory)
+            score_items = list(scorecard.cases)
+            self._persist_running_state(
+                store,
+                execution_artifact,
+                judgment_artifact,
+                scorecard,
+                log,
+            )
 
         evidence_by_id = {
             record.evidence_id: record for record in self.runtime.ingestion.evidence
         }
         for index, case in enumerate(cases):
+            if (
+                executions[index].execution_status
+                != EvaluationExecutionStatus.NOT_EXECUTED
+                and any(item.case_id == case.case_id for item in judgments)
+            ):
+                continue
             started = time.perf_counter()
             retrieved: list[dict[str, object]] = []
             try:
@@ -476,9 +594,14 @@ class EvaluationWorkflow:
         store.save_text("scorecard.md", scorecard_markdown(scorecard))
         return scorecard
 
-    def run_full(self, output_directory: Path) -> EvaluationRunResult:
-        self.generate(output_directory)
-        return self.run_generated(output_directory)
+    def run_full(
+        self,
+        output_directory: Path,
+        *,
+        resume: bool = False,
+    ) -> EvaluationRunResult:
+        self.generate(output_directory, resume=resume)
+        return self.run_generated(output_directory, resume=resume)
 
     @staticmethod
     def failures(evaluation_directory: Path):

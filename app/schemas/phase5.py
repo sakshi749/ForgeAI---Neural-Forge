@@ -42,7 +42,7 @@ class EvaluationCaseDraft(ForgeModel):
     expected_behavior: str = Field(min_length=1, max_length=2000)
     expected_key_facts: list[str] = Field(max_length=12)
     supporting_document_ids: list[str]
-    supporting_evidence_ids: list[str]
+    supporting_evidence_ids: list[str] = Field(default_factory=list)
     expected_citations: list[EvaluationCaseCitation]
     required_tools: list[str]
     refusal_expected: bool

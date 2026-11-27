@@ -1,0 +1,3 @@
+MARINESPARE — SYNTHETIC PROCUREMENT APPROVAL POLICY (DEMO ONLY)
+Purchase requests must include SKU, quantity, supplier, estimated merchandise subtotal, vessel reference, and business justification. For merchandise subtotal below INR 25000, technical superintendent approval is required. For subtotal from INR 25000 up to and including INR 100000, fleet manager approval is required. For subtotal above INR 100000, procurement director approval is required.
+For out-of-stock catalogue items, procurement must seek a confirmed supplier quotation before committing to a delivery date. The assistant may calculate a merchandise subtotal as unit price multiplied by quantity but must disclose that taxes and freight are excluded. The assistant cannot approve or place an order.
